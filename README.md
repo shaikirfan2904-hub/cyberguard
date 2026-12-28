@@ -64,7 +64,7 @@ The ML model uses **contextual classification** — not simple keyword matching.
 - Real-time ML aggression detection on every outgoing message
 - TF-IDF word + character n-gram features
 - Logistic Regression classifier with class balancing
-- Configurable detection threshold (default 0.65)
+- Configurable detection threshold (defaults to the threshold recorded in the active model metadata)
 - AI Safety Alert modal with confidence, category, and reason
 - Violation tracking with risk levels (LOW → MEDIUM → HIGH → CRITICAL)
 - Blocked message storage for safety auditing
@@ -148,7 +148,6 @@ cyberguard-ai/
 │   └── cleaned_dataset.csv   # Labeled training dataset
 │
 ├── logs/
-│   ├── blocked_messages.log
 │   ├── user_activity.log
 │   └── error.log
 │
@@ -245,11 +244,11 @@ Open **XAMPP Control Panel** and start:
 3. Choose file: `database/schema.sql` from the project folder
 4. Click **Go** to execute
 
-This creates the `cyber_aggression` database with all tables, indexes, and constraints.
+This creates the `cyber_aggression_copy` database with all tables, indexes, and constraints.
 
 ### 3. Verify
 
-In phpMyAdmin, confirm the `cyber_aggression` database exists with these tables:
+In phpMyAdmin, confirm the `cyber_aggression_copy` database exists with these tables:
 - `users`, `friend_requests`, `friendships`, `chat_messages`
 - `abusers`, `blocked_messages`, `chat_read_status`, `notifications`, `user_activity`
 
@@ -315,7 +314,7 @@ All settings are in `.env` (copy from `.env.example`):
 | `MYSQL_PASSWORD` | (empty) | MySQL password |
 | `MYSQL_DB` | cyber_aggression_copy | Database name (must match `database/schema.sql`) |
 | `MYSQL_PORT` | 3306 | MySQL port |
-| `AGGRESSION_THRESHOLD` | 0.65 | ML blocking threshold (0-1) |
+| `AGGRESSION_THRESHOLD` | Model metadata value | Optional ML blocking threshold override (0-1) |
 | `SESSION_EXPIRY_HOURS` | 24 | Session lifetime |
 
 ---
@@ -419,7 +418,7 @@ All settings are in `.env` (copy from `.env.example`):
 - Ensure XAMPP MySQL is running (green in Control Panel)
 - Check `.env` MySQL credentials match your XAMPP setup
 - Default XAMPP MySQL has no password (empty `MYSQL_PASSWORD`)
-- Verify the `cyber_aggression` database was imported
+- Verify the `cyber_aggression_copy` database was imported
 
 ### Socket.IO Not Connecting
 - Ensure you're accessing via `http://localhost:5000` (not the file directly)

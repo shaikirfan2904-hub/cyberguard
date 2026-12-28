@@ -8,8 +8,10 @@ Architecture:
 
 import os
 import json
+import hmac
 import logging
 import datetime
+import secrets
 from functools import wraps
 
 from flask import (
@@ -40,9 +42,6 @@ logging.basicConfig(
 )
 error_logger = logging.getLogger("cyberguard.error")
 error_logger.addHandler(logging.FileHandler(os.path.join(Config.LOG_DIR, "error.log")))
-blocked_logger = logging.getLogger("cyberguard.blocked")
-blocked_logger.addHandler(logging.FileHandler(os.path.join(Config.LOG_DIR, "blocked_messages.log")))
-
 logger = logging.getLogger("cyberguard.app")
 
 # ============================================================
@@ -54,11 +53,39 @@ app.config["SECRET_KEY"] = Config.SECRET_KEY
 
 socketio = SocketIO(
     app,
-    cors_allowed_origins="*",
+    cors_allowed_origins=Config.CORS_ALLOWED_ORIGINS,
     async_mode="eventlet",
     ping_timeout=60,
     ping_interval=25,
 )
+
+if not Config.SECRET_KEY:
+    raise RuntimeError("Set a private SECRET_KEY in .env before starting CyberGuard AI.")
+
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=Config.SESSION_COOKIE_SECURE,
+)
+
+
+@app.before_request
+def protect_state_changing_requests():
+    """Require a session-bound token for browser-originated mutations."""
+    token = session.get("_csrf_token")
+    if not token:
+        token = secrets.token_urlsafe(32)
+        session["_csrf_token"] = token
+
+    if request.path.startswith("/socket.io") or request.method in {"GET", "HEAD", "OPTIONS"}:
+        return None
+
+    supplied = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token")
+    if not supplied or not hmac.compare_digest(str(token), str(supplied)):
+        if request.path.startswith("/api/") or request.is_json:
+            return jsonify({"success": False, "message": "Security token expired. Reload the page and try again."}), 400
+        abort(400, description="Security token expired. Reload the page and try again.")
+    return None
 
 
 @app.after_request
@@ -158,7 +185,6 @@ def init_db():
                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
             fetch=None, commit=True
         )
-        query_db("DROP TABLE IF EXISTS admins", fetch=None, commit=True)
         query_db(
             """CREATE TABLE IF NOT EXISTS user_preferences (
                    username VARCHAR(50) NOT NULL PRIMARY KEY,
@@ -273,6 +299,63 @@ def are_friends(user1, user2):
         return False
 
 
+def persist_blocked_message(sender, receiver, message_text, label, confidence, reason):
+    """Atomically record a blocked attempt, its violation, and its chat placeholder."""
+    conn = get_db()
+    cursor = None
+    try:
+        cursor = conn.cursor(dictionary=True)
+        cursor.execute(
+            """INSERT INTO blocked_messages
+               (username, receiver, message, classification, confidence, reason)
+               VALUES (%s, %s, %s, %s, %s, %s)""",
+            (sender, receiver, message_text, label, confidence, reason),
+        )
+        cursor.execute(
+            """INSERT IGNORE INTO abusers (username, violations, risk_level)
+               VALUES (%s, 0, 'LOW')""",
+            (sender,),
+        )
+        cursor.execute(
+            "SELECT violations FROM abusers WHERE username = %s FOR UPDATE",
+            (sender,),
+        )
+        row = cursor.fetchone()
+        new_count = int(row["violations"] or 0) + 1
+        cursor.execute(
+            """UPDATE abusers
+               SET violations = %s, last_violation = NOW(), risk_level = %s,
+                   updated_at = NOW()
+               WHERE username = %s""",
+            (new_count, compute_risk_level(new_count), sender),
+        )
+        cursor.execute(
+            """INSERT INTO chat_messages
+               (sender, receiver, message, message_type, delivered_at)
+               VALUES (%s, %s, %s, 'blocked', NULL)""",
+            (sender, receiver, "Message blocked due to privacy."),
+        )
+        message_id = cursor.lastrowid
+        cursor.execute(
+            """SELECT id, sender, receiver, message, message_type,
+                      created_at, delivered_at, read_at
+               FROM chat_messages WHERE id = %s""",
+            (message_id,),
+        )
+        message = cursor.fetchone()
+        conn.commit()
+        if not message:
+            raise RuntimeError("Blocked message placeholder could not be loaded after commit.")
+        return new_count, message
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if cursor:
+            cursor.close()
+        conn.close()
+
+
 # ============================================================
 # Auth decorators
 # ============================================================
@@ -349,7 +432,7 @@ def logout():
         except Exception as e:
             error_logger.error(f"Logout error: {e}")
     session.clear()
-    response = redirect(url_for("login"))
+    response = redirect(url_for("index"))
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     response.headers["Pragma"] = "no-cache"
     response.headers["Expires"] = "0"
@@ -740,22 +823,23 @@ def api_send_friend_request():
                 (session["username"], receiver), commit=True
             )
 
-        # Real-time notification
-        notif_id = create_notification(
-            receiver, "friend_request",
-            "New Friend Request",
-            f"{session['username']} sent you a friend request."
-        )
-        socketio.emit(
-            "new_friend_request",
-            {
-                "from": session["username"],
-                "to": receiver,
-                "notification_id": notif_id,
-                "message": f"{session['username']} sent you a friend request.",
-            },
-            room=receiver,
-        )
+        # Persist and broadcast request alerts only when the recipient enabled them.
+        if get_user_preferences(receiver)["notifFriend"]:
+            notif_id = create_notification(
+                receiver, "friend_request",
+                "New Friend Request",
+                f"{session['username']} sent you a friend request."
+            )
+            socketio.emit(
+                "new_friend_request",
+                {
+                    "from": session["username"],
+                    "to": receiver,
+                    "notification_id": notif_id,
+                    "message": f"{session['username']} sent you a friend request.",
+                },
+                room=receiver,
+            )
 
         logger.info(f"Friend request: {session['username']} -> {receiver}")
         return jsonify({"success": True, "message": "Friend request sent."}), 201
@@ -888,6 +972,12 @@ def api_remove_friend(username):
                 (current_user, username, username, current_user)
             )
             cursor.execute(
+                """DELETE FROM blocked_messages
+                   WHERE (username = %s AND receiver = %s)
+                      OR (username = %s AND receiver = %s)""",
+                (current_user, username, username, current_user)
+            )
+            cursor.execute(
                 """DELETE FROM chat_read_status
                    WHERE (username = %s AND friend = %s) OR (username = %s AND friend = %s)""",
                 (current_user, username, username, current_user)
@@ -962,6 +1052,25 @@ def api_get_messages(username):
             return jsonify({"success": False, "message": "Page must be a positive integer."}), 400
         per_page = Config.MESSAGES_PER_PAGE
         offset = (page - 1) * per_page
+
+        # If a recipient was offline when messages arrived, opening the thread
+        # confirms delivery and updates the sender's ticks from the stored state.
+        if page == 1:
+            pending_delivery = query_db(
+                """SELECT id, sender FROM chat_messages
+                   WHERE sender = %s AND receiver = %s AND delivered_at IS NULL""",
+                (username, session["username"]), fetch="all"
+            ) or []
+            if pending_delivery:
+                query_db(
+                    """UPDATE chat_messages SET delivered_at = NOW()
+                       WHERE sender = %s AND receiver = %s AND delivered_at IS NULL""",
+                    (username, session["username"]), fetch=None, commit=True
+                )
+                for pending in pending_delivery:
+                    socketio.emit(
+                        "message_delivered", {"message_id": pending["id"]}, room=pending["sender"]
+                    )
 
         messages = query_db(
             """SELECT id, sender, receiver, message, message_type, created_at, delivered_at,
@@ -1282,7 +1391,7 @@ def handle_disconnect():
 def handle_join_chat(data):
     """Join a personal room for receiving messages from a specific user."""
     other_user = (data or {}).get("username")
-    if not other_user:
+    if not other_user or not are_friends(session["username"], other_user):
         return
     # Create a deterministic room name for the conversation pair
     room = "_".join(sorted([session["username"], other_user]))
@@ -1293,7 +1402,7 @@ def handle_join_chat(data):
 @socketio.on("leave_chat")
 def handle_leave_chat(data):
     other_user = (data or {}).get("username")
-    if not other_user:
+    if not other_user or not are_friends(session["username"], other_user):
         return
     room = "_".join(sorted([session["username"], other_user]))
     leave_room(room)
@@ -1302,7 +1411,7 @@ def handle_leave_chat(data):
 @socketio.on("typing_start")
 def handle_typing_start(data):
     receiver = (data or {}).get("receiver")
-    if not receiver:
+    if not receiver or not are_friends(session["username"], receiver):
         return
     emit("typing_start", {"sender": session["username"]}, room=receiver)
 
@@ -1310,7 +1419,7 @@ def handle_typing_start(data):
 @socketio.on("typing_stop")
 def handle_typing_stop(data):
     receiver = (data or {}).get("receiver")
-    if not receiver:
+    if not receiver or not are_friends(session["username"], receiver):
         return
     emit("typing_stop", {"sender": session["username"]}, room=receiver)
 
@@ -1380,11 +1489,6 @@ def handle_send_message(data):
         )
         confidence = max(0.0, min(1.0, confidence))
 
-        category = result.get(
-            "category",
-            "AGGRESSIVE" if blocked else "SAFE"
-        )
-
         reason = result.get(
             "reason",
             "aggressive_detection" if blocked else "ml_model"
@@ -1399,7 +1503,7 @@ def handle_send_message(data):
     except Exception as e:
         error_logger.exception(
             f"ML detection error | sender={sender} receiver={receiver} "
-            f"message='{message_text[:80]}' | error={e}"
+            f"message_length={len(message_text)} | error={type(e).__name__}"
         )
 
         emit(
@@ -1418,110 +1522,29 @@ def handle_send_message(data):
     # ------------------------------------------------------------
     if blocked:
         try:
-            # Store the ORIGINAL aggressive text only in blocked_messages.
-            query_db(
-                """INSERT INTO blocked_messages
-                   (username, receiver, message, classification, confidence, reason)
-                   VALUES (%s, %s, %s, %s, %s, %s)""",
-                (
-                    sender,
-                    receiver,
-                    message_text,
-                    label,
-                    confidence,
-                    reason
-                ),
-                commit=True
+            new_count, blocked_msg = persist_blocked_message(
+                sender, receiver, message_text, label, confidence, reason
+            )
+            blocked_placeholder = blocked_msg["message"]
+
+            logger.info(
+                f"Blocked message recorded | sender={sender} receiver={receiver} "
+                f"confidence={confidence:.4f}"
             )
 
-            # Increment violation count.
-            abuser = query_db(
-                "SELECT id, violations FROM abusers WHERE username = %s",
-                (sender,),
-                fetch="one"
-            )
+            blocked_msg_data = {
+                "id": blocked_msg["id"],
+                "sender": blocked_msg["sender"],
+                "receiver": blocked_msg["receiver"],
+                "message": blocked_msg["message"],
+                "message_type": "blocked",
+                "created_at": blocked_msg["created_at"].isoformat() if blocked_msg["created_at"] else None,
+                "delivered_at": blocked_msg["delivered_at"].isoformat() if blocked_msg["delivered_at"] else None,
+                "read_at": blocked_msg["read_at"].isoformat() if blocked_msg["read_at"] else None,
+            }
 
-            if abuser:
-                new_count = int(abuser["violations"] or 0) + 1
-                risk = compute_risk_level(new_count)
-
-                query_db(
-                    """UPDATE abusers
-                       SET violations = %s,
-                           last_violation = NOW(),
-                           risk_level = %s,
-                           updated_at = NOW()
-                       WHERE username = %s""",
-                    (new_count, risk, sender),
-                    commit=True
-                )
-            else:
-                new_count = 1
-
-                query_db(
-                    """INSERT INTO abusers
-                       (username, violations, last_violation, risk_level)
-                       VALUES (%s, 1, NOW(), %s)""",
-                    (sender, compute_risk_level(1)),
-                    commit=True
-                )
-
-            blocked_logger.info(
-                f"BLOCKED | sender={sender} receiver={receiver} "
-                f"confidence={confidence:.4f} "
-                f"message='{message_text[:80]}'"
-            )
-
-            # Only this privacy-safe placeholder enters chat history.
-            blocked_placeholder = "Message blocked due to privacy."
-
-            blocked_message_id = query_db(
-                """INSERT INTO chat_messages
-                   (sender, receiver, message, message_type, delivered_at)
-                   VALUES (%s, %s, %s, 'blocked', NOW())""",
-                (sender, receiver, blocked_placeholder),
-                fetch="lastrowid", commit=True
-            )
-
-            blocked_msg = query_db(
-                """SELECT id, sender, receiver, message, message_type,
-                          created_at, delivered_at, read_at
-                   FROM chat_messages
-                   WHERE id = %s""",
-                (blocked_message_id,),
-                fetch="one"
-            )
-
-            if blocked_msg:
-                blocked_msg_data = {
-                    "id": blocked_msg["id"],
-                    "sender": blocked_msg["sender"],
-                    "receiver": blocked_msg["receiver"],
-                    "message": blocked_msg["message"],
-                    "message_type": "blocked",
-                    "created_at": (
-                        blocked_msg["created_at"].isoformat()
-                        if blocked_msg["created_at"] else None
-                    ),
-                    "delivered_at": (
-                        blocked_msg["delivered_at"].isoformat()
-                        if blocked_msg["delivered_at"] else None
-                    ),
-                    "read_at": (
-                        blocked_msg["read_at"].isoformat()
-                        if blocked_msg["read_at"] else None
-                    ),
-                }
-
-                # Receiver sees only the privacy placeholder.
-                socketio.emit(
-                    "receive_blocked_message",
-                    blocked_msg_data,
-                    room=receiver
-                )
-
-                # Sender sees the same placeholder.
-                emit("blocked_message_sent", blocked_msg_data)
+            socketio.emit("receive_blocked_message", blocked_msg_data, room=receiver)
+            emit("blocked_message_sent", blocked_msg_data)
 
             emit(
                 "message_blocked",
@@ -1557,8 +1580,8 @@ def handle_send_message(data):
     try:
         message_id = query_db(
             """INSERT INTO chat_messages
-               (sender, receiver, message, message_type, delivered_at)
-               VALUES (%s, %s, %s, 'text', NOW())""",
+               (sender, receiver, message, message_type)
+               VALUES (%s, %s, %s, 'text')""",
             (sender, receiver, message_text),
             fetch="lastrowid", commit=True
         )
@@ -1599,6 +1622,18 @@ def handle_send_message(data):
             ),
         }
 
+        # Persist message alerts so an offline recipient sees them on next login.
+        try:
+            if get_user_preferences(receiver)["notifMessage"]:
+                msg_data["notification_id"] = create_notification(
+                    receiver,
+                    "message",
+                    "New message",
+                    f"New message from @{sender}",
+                )
+        except Exception as notification_error:
+            error_logger.error(f"Message notification failed | receiver={receiver}: {notification_error}")
+
         # Receiver gets the message in real time.
         socketio.emit(
             "receive_message",
@@ -1625,11 +1660,34 @@ def handle_send_message(data):
         )
 
 
+@socketio.on("message_delivered")
+def handle_message_delivered(data):
+    """Record delivery only after the receiver's socket acknowledges receipt."""
+    message_id = (data or {}).get("message_id")
+    receiver = session.get("username")
+    if not receiver or not message_id:
+        return
+    try:
+        message = query_db(
+            "SELECT id, sender, receiver FROM chat_messages WHERE id = %s",
+            (message_id,), fetch="one"
+        )
+        if not message or message["receiver"] != receiver:
+            return
+        query_db(
+            "UPDATE chat_messages SET delivered_at = COALESCE(delivered_at, NOW()) WHERE id = %s",
+            (message_id,), fetch=None, commit=True
+        )
+        socketio.emit("message_delivered", {"message_id": message_id}, room=message["sender"])
+    except Exception as e:
+        error_logger.error(f"Delivery receipt error: {type(e).__name__}")
+
+
 @socketio.on("message_read")
 def handle_message_read(data):
     """Mark messages as read when user opens a chat."""
     other_user = (data or {}).get("username")
-    if not other_user:
+    if not other_user or not are_friends(session["username"], other_user):
         return
 
     try:
@@ -1661,8 +1719,15 @@ def handle_get_online_users():
     """Return list of currently online users."""
     try:
         online = query_db(
-            "SELECT username FROM users WHERE status = 'online'",
-            fetch="all"
+            """SELECT u.username
+               FROM friendships f
+               JOIN users u ON u.username = CASE
+                   WHEN f.user1 = %s THEN f.user2 ELSE f.user1 END
+               LEFT JOIN user_preferences p ON p.username = u.username
+               WHERE (f.user1 = %s OR f.user2 = %s)
+                 AND u.status = 'online'
+                 AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(p.preferences_json, '$.onlineStatus')), 'true') <> 'false'""",
+            (session["username"], session["username"], session["username"]), fetch="all"
         )
         emit("online_users", {"users": [u["username"] for u in (online or [])]})
     except Exception as e:
@@ -1698,4 +1763,4 @@ if __name__ == "__main__":
         logger.warning("Start MySQL via XAMPP and import database/schema.sql")
 
     logger.info("Starting CyberGuard AI...")
-    socketio.run(app, host="0.0.0.0", port=5000, debug=True, allow_unsafe_werkzeug=True)
+    socketio.run(app, host=Config.HOST, port=5000, debug=Config.DEBUG)
