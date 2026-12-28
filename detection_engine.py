@@ -45,6 +45,9 @@ AGGRESSIVE_PHRASES = [
     "shut up",
     "hate you",
     "go away",
+    "dumbass",
+    "waste fellow",
+    "you are waste fellow",
 
     # Threatening / self-harm directed abuse
     "kill yourself",
